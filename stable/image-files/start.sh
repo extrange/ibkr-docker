@@ -5,17 +5,47 @@ set -Eeuo pipefail
 
 export DISPLAY=:0
 
-# Clear previous lockfile
-rm -f /tmp/.X0-lock
+# Clear previous lockfile/socket
+rm -f /tmp/.X0-lock /tmp/.X11-unix/X0
 
-# Start VNC server
-Xvnc -SecurityTypes None -AlwaysShared=1 -geometry 1920x1080 :0 &
+# Start VNC server, then wait for its display socket before starting clients.
+# Otherwise openbox or the Gateway can start before display :0 is ready
+# (especially on slower hosts), leaving the container with a black VNC screen
+# and IBC unable to find the login dialog.
+if command -v Xvnc >/dev/null 2>&1; then
+    Xvnc -SecurityTypes None -AlwaysShared=1 -geometry 1920x1080 :0 &
+    XVNC_PID=$!
+
+    for _ in $(seq 1 100); do
+        if [[ -S /tmp/.X11-unix/X0 ]]; then
+            break
+        fi
+        if ! kill -0 "$XVNC_PID" 2>/dev/null; then
+            printf "Xvnc exited before display :0 was ready\n" >&2
+            exit 1
+        fi
+        sleep 0.1
+    done
+    if [[ ! -S /tmp/.X11-unix/X0 ]]; then
+        printf "Timed out waiting for Xvnc display :0\n" >&2
+        exit 1
+    fi
+fi
 
 # Start noVNC server
 ./noVNC/utils/novnc_proxy --vnc localhost:5900 &
 
 # Start openbox
 openbox &
+
+# IB Gateway/TWS 10.50+ use Java 25 and a newer JavaFX/Java2D stack. Force
+# software rendering because hardware OpenGL/Vulkan paths can fail or leave a
+# black screen under Xvnc, especially when the container is privileged and can
+# see the host GPU. Also pin the UI to English: IBC only recognises the English
+# login dialog controls, and an unrecognised login window ends in exit code
+# 1112 (LoginDialogDisplayTimeout).
+JAVA_RENDER_OPTIONS="-Djava.awt.headless=false -Dprism.order=sw -Dsun.java2d.opengl=false -Duser.language=en -Duser.country=US"
+export _JAVA_OPTIONS="${JAVA_RENDER_OPTIONS}${_JAVA_OPTIONS:+ ${_JAVA_OPTIONS}}"
 
 # Start either TWS or IB Gateway
 if [[ -z ${GATEWAY_OR_TWS:-} ]]; then
